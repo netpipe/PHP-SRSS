@@ -12,6 +12,9 @@
  *
  * Cron:     GET/POST ?op=cron&key=<CRON_KEY>   (lazy updates also run
  *           automatically from the web UI)
+ * Also:     OPML import/export, refresh interval (site default + per feed),
+ *           user accounts (registration on/off, admin page), themes + own CSS,
+ *           drag & drop ordering of feeds and categories
  */
 
 /* ---------------------------- configuration ---------------------------- */
@@ -27,7 +30,11 @@ const USER_AGENT          = 'Mozilla/5.0 (compatible; carss/1.0)';
 const APP_VERSION         = '1.0';
 const API_LEVEL           = 14;
 const REFRESH_FLOOR       = 900;                    // min seconds between auto-refreshes per feed
-const RSS_KEY             = 'change-me-rss';        // NEW: Access starred RSS via ?op=rss&key=...
+const RSS_KEY             = 'change-me-rss';        // old shared key for ?op=rss&key=...&uid=  - ignored while it is the default;
+                                                    // every user now has their own starred-RSS link (Settings)
+const BLOCK_PRIVATE_FEEDS = true;                   // only admins may subscribe to feeds on local / private network addresses
+const UPDATE_BUDGET       = 25;                     // seconds of fetching per refresh request (the rest continues in the next one)
+const FORCE_REFRESH_GAP   = 60;                     // the Refresh button re-fetches a feed at most once a minute
 /* ------------------------------- bootstrap ------------------------------ */
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
@@ -171,8 +178,8 @@ function count_feeds(int $uid): int {
     $st->execute([$uid]); return (int)$st->fetchColumn();
 }
 function count_due(int $uid): int {
-    $st = db()->prepare('SELECT COUNT(*) FROM feeds WHERE owner_uid=? AND last_updated + MAX(?, update_interval) <= ?');
-    $st->execute([$uid, REFRESH_FLOOR, time()]); return (int)$st->fetchColumn();
+    $st = db()->prepare('SELECT COUNT(*) FROM feeds f WHERE owner_uid=? AND ' . due_sql());
+    $st->execute(array_merge([$uid], due_params())); return (int)$st->fetchColumn();
 }
 function cat_unread(int $uid, int $cat): int {
     $st = db()->prepare('SELECT COUNT(*) FROM articles a JOIN feeds f ON f.id=a.feed_id WHERE f.owner_uid=? AND f.category_id=? AND a.unread=1');
@@ -253,31 +260,51 @@ function text_excerpt(string $html, int $len = 200): string {
 }
 
 /* ------------------------- fetching & sanitising ------------------------ */
-function fetch_url(string $url): array { // [ok, body|null, error]
-    if (filter_var($url, FILTER_VALIDATE_URL) === false || !preg_match('#^https?://#i', $url))
-        return [false, null, 'invalid URL'];
-    if (function_exists('curl_init')) {
+function fetch_url(string $url, bool $allowPrivate = true): array { // [ok, body|null, error]
+    for ($hop = 0; $hop <= 5; $hop++) {
+        if (filter_var($url, FILTER_VALIDATE_URL) === false || !preg_match('#^https?://#i', $url))
+            return [false, null, 'invalid URL'];
+        $parts = parse_url($url);
+        $host = (string)($parts['host'] ?? '');
+        $port = (int)($parts['port'] ?? (strtolower((string)$parts['scheme']) === 'https' ? 443 : 80));
+        $pin = null;
+        if (!$allowPrivate) {                       // every address the name points to must be public; then use exactly that one
+            $ips = host_ips($host);
+            if (!$ips) return [false, null, 'host not found'];
+            foreach ($ips as $ip) if (!ip_is_public($ip)) return [false, null, 'local / private network addresses are not allowed'];
+            $pin = $ips[0];
+        }
+        if (!function_exists('curl_init')) {
+            if (!$allowPrivate) return [false, null, 'the curl extension is needed to fetch this feed safely'];
+            $ctx = stream_context_create(['http' => ['timeout' => FETCH_TIMEOUT, 'user_agent' => USER_AGENT, 'follow_location' => 1, 'max_redirects' => 5]]);
+            $body = @file_get_contents($url, false, $ctx, 0, MAX_FETCH_BYTES);
+            return $body === false ? [false, null, 'fetch failed'] : [true, $body, ''];
+        }
         $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 5,
+        $opts = [
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_TIMEOUT => FETCH_TIMEOUT, CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_USERAGENT => USER_AGENT, CURLOPT_ACCEPT_ENCODING => '',
             CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_MAXFILESIZE => MAX_FETCH_BYTES,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
-        ]);
+        ];
+        if ($pin !== null && !filter_var(trim($host, '[]'), FILTER_VALIDATE_IP))
+            $opts[CURLOPT_RESOLVE] = [$host . ':' . $port . ':' . (str_contains($pin, ':') ? '[' . $pin . ']' : $pin)];
+        curl_setopt_array($ch, $opts);
         $body = curl_exec($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $loc  = (string)curl_getinfo($ch, CURLINFO_REDIRECT_URL);
         $err  = curl_error($ch);
         curl_close($ch);
         if ($body === false) return [false, null, $err ?: 'fetch failed'];
+        if ($code >= 300 && $code < 400 && $code !== 304 && $loc !== '') { $url = $loc; continue; }   // follow it, checked again
         if ($code === 304)   return [true, null, 'not modified'];
         if ($code < 200 || $code >= 300) return [false, null, "HTTP $code"];
+        if (strlen($body) > MAX_FETCH_BYTES) return [false, null, 'feed too big'];
         return [true, $body, ''];
     }
-    $ctx = stream_context_create(['http' => ['timeout' => FETCH_TIMEOUT, 'user_agent' => USER_AGENT, 'follow_location' => 1, 'max_redirects' => 5]]);
-    $body = @file_get_contents($url, false, $ctx, 0, MAX_FETCH_BYTES);
-    return $body === false ? [false, null, 'fetch failed'] : [true, $body, ''];
+    return [false, null, 'too many redirects'];
 }
 
 function parse_feed(string $body): ?array {
@@ -414,23 +441,25 @@ function update_feed_row(int $fid): int { // returns new article count
     $st->execute([$fid]);
     $f = $st->fetch();
     if (!$f) return 0;
-    [$ok, $body] = fetch_url($f['feed_url']);
+    [$ok, $body, $err] = fetch_url($f['feed_url'], feed_owner_may_use_private($fid));
+    if ($ok && $body === null) { db()->prepare("UPDATE feeds SET last_updated=?, last_error='' WHERE id=?")->execute([time(), $fid]); return 0; }
     if ($ok && $body !== null) {
         $p = parse_feed($body);
         if ($p) {
             $title = $p['title'] !== '' ? $p['title'] : ($f['title'] !== '' ? $f['title'] : $f['feed_url']);
-            db()->prepare('UPDATE feeds SET title=?, site_url=?, last_updated=? WHERE id=?')
+            db()->prepare("UPDATE feeds SET title=?, site_url=?, last_updated=?, last_error='' WHERE id=?")
                 ->execute([mb_substr($title, 0, 300), $p['site_url'], time(), $fid]);
             return store_items($fid, $p['items']);
         }
+        $err = 'not an RSS / Atom feed';
     }
-    db()->prepare('UPDATE feeds SET last_updated=? WHERE id=?')->execute([time(), $fid]);
+    db()->prepare('UPDATE feeds SET last_updated=?, last_error=? WHERE id=?')->execute([time(), mb_substr((string)$err, 0, 200), $fid]);
     return 0;
 }
 
 function update_due_feeds(?int $uid = null): array {
-    $sql = 'SELECT id FROM feeds WHERE last_updated + MAX(?, update_interval) <= ?';
-    $p = [REFRESH_FLOOR, time()];
+    $sql = 'SELECT id FROM feeds f WHERE ' . due_sql();
+    $p = due_params();
     if ($uid !== null) { $sql .= ' AND owner_uid = ?'; $p[] = $uid; }
     $st = db()->prepare($sql); $st->execute($p);
     $feeds = 0; $articles = 0;
@@ -450,6 +479,246 @@ function purge_old(): void {
             $del->execute([$fid, $fid, MAX_ARTICLES_PER_FEED]);
     }
 }
+
+/* ------------------- settings, accounts, refresh, OPML ------------------- */
+function migrate_schema(): void {
+    $db = db();
+    $db->exec("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    $db->exec("CREATE TABLE IF NOT EXISTS throttle(ip TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)");
+    $db->exec("CREATE INDEX IF NOT EXISTS ix_throttle ON throttle(ip, kind, at)");
+    $add = function (string $t, string $c, string $def) use ($db) {
+        $cols = array_column($db->query("PRAGMA table_info($t)")->fetchAll(), 'name');
+        if (!in_array($c, $cols, true)) $db->exec("ALTER TABLE $t ADD COLUMN $c $def");
+    };
+    $add('users', 'theme', "TEXT NOT NULL DEFAULT 'dark'");
+    $add('users', 'custom_css', "TEXT NOT NULL DEFAULT ''");
+    $add('users', 'rss_key', "TEXT NOT NULL DEFAULT ''");
+    $add('users', 'last_login', 'INTEGER NOT NULL DEFAULT 0');
+    $add('users', 'last_force', 'INTEGER NOT NULL DEFAULT 0');
+    $add('feeds', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    $add('feeds', 'last_error', "TEXT NOT NULL DEFAULT ''");
+    $add('categories', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+}
+function setting(string $k, string $def = ''): string {
+    $st = db()->prepare('SELECT v FROM settings WHERE k=?'); $st->execute([$k]);
+    $v = $st->fetchColumn(); return $v === false ? $def : (string)$v;
+}
+function set_setting(string $k, string $v): void { db()->prepare('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)')->execute([$k, $v]); }
+function registration_open(): bool { return setting('registration_open', '0') === '1'; }
+
+/* refresh interval: each feed's own (update_interval > 0) or the site default; never below REFRESH_FLOOR */
+const INTERVAL_CHOICES = [900 => '15 min', 1800 => '30 min', 3600 => '1 hour', 7200 => '2 hours', 21600 => '6 hours',
+                          43200 => '12 hours', 86400 => '24 hours', 172800 => '48 hours'];
+function default_interval(): int { return max(REFRESH_FLOOR, (int)setting('default_interval', '3600')); }
+function due_sql(): string {      // SQL condition "feed f is due"; params: floor, default, now
+    // CASTs: PDO sends the values as text, and a calculated value compared with text is always "smaller" in SQLite -
+    // that made every feed due on every visit in the original
+    return 'f.last_updated + (CASE WHEN f.update_interval > 0 THEN MAX(CAST(? AS INTEGER), f.update_interval) ELSE CAST(? AS INTEGER) END) <= CAST(? AS INTEGER)';
+}
+function due_params(): array { return [REFRESH_FLOOR, default_interval(), time()]; }
+
+/* ---- throttling (login / registration), per IP ---- */
+function client_ip(): string { return (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'); }
+function throttled(string $kind, int $max, int $window): bool {
+    $db = db();
+    $db->prepare('DELETE FROM throttle WHERE at < ?')->execute([time() - 86400]);
+    $st = $db->prepare('SELECT COUNT(*) FROM throttle WHERE ip=? AND kind=? AND at>=?');
+    $st->execute([client_ip(), $kind, time() - $window]);
+    return (int)$st->fetchColumn() >= $max;
+}
+function throttle_hit(string $kind): void { db()->prepare('INSERT INTO throttle(ip,kind,at) VALUES(?,?,?)')->execute([client_ip(), $kind, time()]); }
+function throttle_clear(string $kind): void { db()->prepare('DELETE FROM throttle WHERE ip=? AND kind=?')->execute([client_ip(), $kind]); }
+
+/* ---- per-user starred-RSS key ---- */
+function user_rss_key(int $uid): string {
+    $u = user_row($uid);
+    if (!$u) return '';
+    if ((string)$u['rss_key'] !== '') return (string)$u['rss_key'];
+    $k = bin2hex(random_bytes(16));
+    db()->prepare('UPDATE users SET rss_key=? WHERE id=?')->execute([$k, $uid]);
+    return $k;
+}
+
+/* ---- feeds on local / private network addresses (only admins may add those when BLOCK_PRIVATE_FEEDS) ---- */
+function ip_is_public(string $ip): bool {
+    return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false
+        && !preg_match('/^(0\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|::ffff:(127|10|192\.168|169\.254)\.)/i', $ip);
+}
+function host_ips(string $host): array {
+    $host = trim($host, '[]');
+    if (filter_var($host, FILTER_VALIDATE_IP)) return [$host];
+    $ips = @gethostbynamel($host) ?: [];
+    foreach (@dns_get_record($host, DNS_AAAA) ?: [] as $r) if (!empty($r['ipv6'])) $ips[] = $r['ipv6'];
+    return array_values(array_unique($ips));
+}
+function feed_owner_may_use_private(int $fid): bool {
+    if (!BLOCK_PRIVATE_FEEDS) return true;
+    $st = db()->prepare('SELECT u.access_level FROM feeds f JOIN users u ON u.id=f.owner_uid WHERE f.id=?');
+    $st->execute([$fid]);
+    return (int)$st->fetchColumn() >= 10;
+}
+
+/* ---- OPML ---- */
+function opml_export(int $uid): string {
+    $x = new XMLWriter(); $x->openMemory(); $x->setIndent(true);
+    $x->startDocument('1.0', 'UTF-8');
+    $x->startElement('opml'); $x->writeAttribute('version', '2.0');
+    $x->startElement('head');
+    $x->writeElement('title', 'Feeds of ' . (string)(user_row($uid)['login'] ?? ''));
+    $x->writeElement('dateCreated', gmdate('D, d M Y H:i:s \G\M\T'));
+    $x->endElement();
+    $x->startElement('body');
+    $feedsIn = function (int $cat) use ($x, $uid) {
+        $st = db()->prepare('SELECT title, feed_url, site_url FROM feeds WHERE owner_uid=? AND category_id=? ORDER BY sort_order, title COLLATE NOCASE');
+        $st->execute([$uid, $cat]);
+        foreach ($st->fetchAll() as $f) {
+            $x->startElement('outline');
+            $t = $f['title'] !== '' ? $f['title'] : $f['feed_url'];
+            $x->writeAttribute('type', 'rss'); $x->writeAttribute('text', $t); $x->writeAttribute('title', $t);
+            $x->writeAttribute('xmlUrl', $f['feed_url']);
+            if ($f['site_url'] !== '') $x->writeAttribute('htmlUrl', $f['site_url']);
+            $x->endElement();
+        }
+    };
+    $feedsIn(0);
+    $st = db()->prepare('SELECT id, title FROM categories WHERE owner_uid=? ORDER BY sort_order, title COLLATE NOCASE');
+    $st->execute([$uid]);
+    foreach ($st->fetchAll() as $c) {
+        $x->startElement('outline'); $x->writeAttribute('text', $c['title']); $x->writeAttribute('title', $c['title']);
+        $feedsIn((int)$c['id']);
+        $x->endElement();
+    }
+    $x->endElement(); $x->endElement(); $x->endDocument();
+    return $x->outputMemory();
+}
+/* Imports feeds (and their folders as categories). Feeds are fetched later by the normal refresh. */
+function opml_import(int $uid, string $text): array {
+    if (strlen($text) > 2 * 1024 * 1024) throw new RuntimeException('OPML file too big (max 2 MB)');
+    $prev = libxml_use_internal_errors(true);
+    $xml = simplexml_load_string($text, 'SimpleXMLElement', LIBXML_NONET);
+    libxml_clear_errors(); libxml_use_internal_errors($prev);
+    if (!$xml || !isset($xml->body)) throw new RuntimeException('Not an OPML file');
+    $db = db(); $added = 0; $dupes = 0; $bad = 0; $cats = 0;
+    $catId = function (string $title) use ($db, $uid, &$cats): int {
+        $title = mb_substr(trim($title), 0, 100);
+        if ($title === '') return 0;
+        $st = $db->prepare('SELECT id FROM categories WHERE owner_uid=? AND title=?'); $st->execute([$uid, $title]);
+        $id = $st->fetchColumn();
+        if ($id) return (int)$id;
+        $db->prepare('INSERT INTO categories(owner_uid,title,sort_order) VALUES(?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM categories WHERE owner_uid=?))')->execute([$uid, $title, $uid]);
+        $cats++;
+        return (int)$db->lastInsertId();
+    };
+    $walk = function (SimpleXMLElement $node, int $cat) use (&$walk, $db, $uid, $catId, &$added, &$dupes, &$bad) {
+        foreach ($node->outline as $o) {
+            $url = trim((string)($o['xmlUrl'] ?? ''));
+            if ($url === '') {                                  // a folder: its feeds go into a category of that name
+                $walk($o, $catId((string)($o['title'] ?? $o['text'] ?? '')));
+                continue;
+            }
+            if (filter_var($url, FILTER_VALIDATE_URL) === false || !preg_match('#^https?://#i', $url)) { $bad++; continue; }
+            if (feed_exists($uid, $url)) { $dupes++; continue; }
+            $t = mb_substr(trim((string)($o['title'] ?? $o['text'] ?? '')), 0, 300);
+            $db->prepare('INSERT INTO feeds(owner_uid,category_id,title,site_url,feed_url,sort_order) VALUES(?,?,?,?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM feeds WHERE owner_uid=? AND category_id=?))')
+               ->execute([$uid, $cat, $t !== '' ? $t : $url, (string)($o['htmlUrl'] ?? ''), $url, $uid, $cat]);
+            $added++;
+        }
+    };
+    $db->beginTransaction();
+    try { $walk($xml->body, 0); $db->commit(); } catch (Throwable $e) { $db->rollBack(); throw $e; }
+    return ['added' => $added, 'duplicates' => $dupes, 'invalid' => $bad, 'categories' => $cats];
+}
+
+/* ---- drag & drop order: categories in order, and for each category its feeds in order ---- */
+function save_order(int $uid, array $cats, array $feedsByCat): void {
+    $db = db();
+    $db->beginTransaction();
+    try {
+        $own = $db->prepare('SELECT id FROM categories WHERE id=? AND owner_uid=?');
+        foreach (array_values($cats) as $i => $cid) {
+            $own->execute([(int)$cid, $uid]);
+            if ($own->fetch()) $db->prepare('UPDATE categories SET sort_order=? WHERE id=?')->execute([$i + 1, (int)$cid]);
+        }
+        $ownF = $db->prepare('SELECT id FROM feeds WHERE id=? AND owner_uid=?');
+        foreach ($feedsByCat as $cat => $ids) {
+            $cat = owner_cat($uid, (int)$cat);
+            foreach (array_values((array)$ids) as $i => $fid) {
+                $ownF->execute([(int)$fid, $uid]);
+                if ($ownF->fetch()) $db->prepare('UPDATE feeds SET category_id=?, sort_order=? WHERE id=?')->execute([$cat, $i + 1, (int)$fid]);
+            }
+        }
+        $db->commit();
+    } catch (Throwable $e) { $db->rollBack(); throw $e; }
+}
+function set_feed(int $uid, int $fid, array $r): void {
+    $st = db()->prepare('SELECT id FROM feeds WHERE id=? AND owner_uid=?'); $st->execute([$fid, $uid]);
+    if (!$st->fetch()) throw new RuntimeException('Feed not found');
+    if (isset($r['update_interval'])) {
+        $iv = (int)$r['update_interval'];
+        if ($iv !== 0 && !isset(INTERVAL_CHOICES[$iv])) throw new RuntimeException('Bad refresh interval');
+        db()->prepare('UPDATE feeds SET update_interval=? WHERE id=?')->execute([$iv, $fid]);
+    }
+    if (isset($r['category_id'])) {
+        $cat = owner_cat($uid, (int)$r['category_id']);
+        db()->prepare('UPDATE feeds SET category_id=?, sort_order=(SELECT COALESCE(MAX(sort_order),0)+1 FROM feeds WHERE owner_uid=? AND category_id=?) WHERE id=?')
+            ->execute([$cat, $uid, $cat, $fid]);
+    }
+}
+function feed_list(int $uid): array {
+    $st = db()->prepare('SELECT f.id,f.category_id,f.title,f.feed_url,f.site_url,f.update_interval,f.last_updated,f.last_error,f.sort_order,COALESCE(u.n,0) unread FROM feeds f
+        LEFT JOIN (SELECT feed_id,COUNT(*) n FROM articles WHERE unread=1 GROUP BY feed_id) u ON u.feed_id=f.id
+        WHERE f.owner_uid=? ORDER BY f.sort_order, f.title COLLATE NOCASE');
+    $st->execute([$uid]);
+    $def = default_interval();
+    return array_map(fn($r) => [
+        'id' => (int)$r['id'], 'category_id' => (int)$r['category_id'],
+        'title' => $r['title'] !== '' ? $r['title'] : $r['feed_url'], 'unread' => (int)$r['unread'],
+        'feed_url' => $r['feed_url'], 'site_url' => $r['site_url'],
+        'update_interval' => (int)$r['update_interval'], 'last_updated' => (int)$r['last_updated'],
+        'next_update' => (int)$r['last_updated'] + ((int)$r['update_interval'] > 0 ? max(REFRESH_FLOOR, (int)$r['update_interval']) : $def),
+        'last_error' => $r['last_error'], 'order_id' => (int)$r['sort_order'],
+    ], $st->fetchAll());
+}
+function cat_list(int $uid): array {
+    $st = db()->prepare('SELECT id,title,sort_order FROM categories WHERE owner_uid=? ORDER BY sort_order, title COLLATE NOCASE');
+    $st->execute([$uid]);
+    return array_map(fn($r) => ['id' => (int)$r['id'], 'title' => $r['title'], 'order_id' => (int)$r['sort_order']], $st->fetchAll());
+}
+/* Fetch due feeds (or all of a user's feeds: $force) for up to $budget seconds (0 = no limit). */
+function refresh_feeds(int $uid, bool $force, int $budget): array {
+    if ($force) {
+        $st = db()->prepare('SELECT id FROM feeds f WHERE owner_uid=? AND last_updated < ? ORDER BY last_updated');
+        $st->execute([$uid, time() - FORCE_REFRESH_GAP]);
+    } else {
+        $st = db()->prepare('SELECT id FROM feeds f WHERE owner_uid=? AND ' . due_sql() . ' ORDER BY last_updated');
+        $st->execute(array_merge([$uid], due_params()));
+    }
+    $ids = $st->fetchAll(PDO::FETCH_COLUMN);
+    $t0 = microtime(true); $feeds = 0; $articles = 0;
+    foreach ($ids as $fid) {
+        if ($budget > 0 && $feeds > 0 && microtime(true) - $t0 > $budget) break;
+        $articles += update_feed_row((int)$fid); $feeds++;
+    }
+    if ($feeds) purge_old();
+    return ['updated' => $feeds, 'new_articles' => $articles, 'remaining' => count($ids) - $feeds];
+}
+function user_prefs(int $uid): array {
+    $u = user_row($uid);
+    return ['theme' => (string)($u['theme'] ?? 'dark'), 'custom_css' => (string)($u['custom_css'] ?? '')];
+}
+const THEMES = ['dark' => 'Dark', 'light' => 'Light', 'sepia' => 'Sepia', 'auto' => 'Follow the system (dark / light)'];
+function set_prefs(int $uid, array $r): void {
+    if (isset($r['theme'])) {
+        if (!isset(THEMES[(string)$r['theme']])) throw new RuntimeException('Unknown theme');
+        db()->prepare('UPDATE users SET theme=? WHERE id=?')->execute([(string)$r['theme'], $uid]);
+    }
+    if (isset($r['custom_css'])) {
+        $css = (string)$r['custom_css'];
+        if (strlen($css) > 20000) throw new RuntimeException('Custom CSS too long (max 20 KB)');
+        db()->prepare('UPDATE users SET custom_css=? WHERE id=?')->execute([$css, $uid]);
+    }
+}
+function safe_css(string $css): string { return str_replace(['</', '<!--'], ['<\\/', ''], $css); }   // can't close the <style> tag
 
 /* ------------------------------ tt-rss API ------------------------------ */
 class ApiErr extends Exception {
@@ -478,9 +747,13 @@ function handle_api(): void {
 function api_call(string $op, array $r, int $uid): mixed {
     switch ($op) {
         case 'login': {
+            if (throttled('login', 10, 900)) throw new ApiErr('LOGIN_ERROR: too many failed logins, wait 15 minutes', 1);
             $u = find_user((string)($r['user'] ?? ''));
-            if (!$u || !password_verify((string)($r['password'] ?? ''), $u['pwd_hash']))
+            if (!$u || !password_verify((string)($r['password'] ?? ''), $u['pwd_hash'])) {
+                throttle_hit('login');
                 throw new ApiErr('LOGIN_ERROR', 1);
+            }
+            db()->prepare('UPDATE users SET last_login=? WHERE id=?')->execute([time(), (int)$u['id']]);
             session_regenerate_id(true);
             $_SESSION['uid'] = (int)$u['id'];
             $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -511,6 +784,40 @@ function api_call(string $op, array $r, int $uid): mixed {
         case 'getconfig':   return ['icons_dir' => '', 'icons_url' => '', 'daemon_is_running' => true, 'num_feeds' => count_feeds($uid)];
         case 'getcounters': return ['feeds' => []];
         case 'sharetopublished': return true;
+        // ---- extra calls (used by the desktop client) ----
+        case 'catchupfeed': {
+            $fid = (int)($r['feed_id'] ?? 0);
+            if (!empty($r['is_cat'])) {
+                db()->prepare('UPDATE articles SET unread=0 WHERE feed_id IN (SELECT id FROM feeds WHERE owner_uid=? AND category_id=?)')->execute([$uid, $fid]);
+            } else {
+                [$w, $p] = scope_where($uid, $fid);
+                db()->prepare("UPDATE articles SET unread=0 WHERE id IN (SELECT a.id FROM articles a JOIN feeds f ON f.id=a.feed_id WHERE $w)")->execute($p);
+            }
+            return ['status' => 'OK'];
+        }
+        case 'getfeedtree':   return ['categories' => cat_list($uid), 'feeds' => feed_list($uid), 'default_interval' => default_interval(),
+                                      'intervals' => INTERVAL_CHOICES, 'due' => count_due($uid)];
+        case 'updatefeeds':   session_write_close(); @set_time_limit(UPDATE_BUDGET + 60); @ignore_user_abort(true);
+                              return refresh_feeds($uid, !empty($r['force']), UPDATE_BUDGET);
+        case 'setfeed':       set_feed($uid, (int)($r['feed_id'] ?? 0), $r); return ['status' => 'OK'];
+        case 'reorder':       save_order($uid, (array)($r['categories'] ?? []), (array)($r['feeds'] ?? [])); return ['status' => 'OK'];
+        case 'addcategory': {
+            $t = trim((string)($r['title'] ?? ''));
+            if ($t === '' || mb_strlen($t) > 100) throw new ApiErr('Bad category name');
+            try { db()->prepare('INSERT INTO categories(owner_uid,title,sort_order) VALUES(?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM categories WHERE owner_uid=?))')->execute([$uid, $t, $uid]); }
+            catch (PDOException) { throw new ApiErr('Category already exists'); }
+            return ['id' => (int)db()->lastInsertId()];
+        }
+        case 'removecategory': {
+            $cid = (int)($r['category_id'] ?? 0);
+            db()->prepare('UPDATE feeds SET category_id=0 WHERE owner_uid=? AND category_id=?')->execute([$uid, $cid]);
+            db()->prepare('DELETE FROM categories WHERE id=? AND owner_uid=?')->execute([$cid, $uid]);
+            return ['status' => 'OK'];
+        }
+        case 'exportopml':    return ['opml' => opml_export($uid)];
+        case 'importopml':    return opml_import($uid, (string)($r['opml'] ?? ''));
+        case 'getprefs':      return user_prefs($uid) + ['themes' => THEMES, 'rss_url' => rss_url($uid)];
+        case 'setprefs':      set_prefs($uid, $r); return ['status' => 'OK'];
         default: throw new ApiErr('UNKNOWN_METHOD: ' . $op);
     }
 }
@@ -520,10 +827,8 @@ function api_categories(int $uid): array {
         ['id' => -1, 'title' => 'Special',      'unread' => count_unread($uid)],
         ['id' =>  0, 'title' => 'Uncategorized','unread' => cat_unread($uid, 0)],
     ];
-    $st = db()->prepare('SELECT id,title FROM categories WHERE owner_uid=? ORDER BY title COLLATE NOCASE');
-    $st->execute([$uid]);
-    foreach ($st->fetchAll() as $c)
-        $cats[] = ['id' => (int)$c['id'], 'title' => $c['title'], 'unread' => cat_unread($uid, (int)$c['id'])];
+    foreach (cat_list($uid) as $c)
+        $cats[] = ['id' => $c['id'], 'title' => $c['title'], 'unread' => cat_unread($uid, $c['id']), 'order_id' => $c['order_id']];
     return $cats;
 }
 
@@ -535,14 +840,14 @@ function api_feeds(int $uid, int $cat_id, bool $unread_only): array {
     ];
     $st = db()->prepare('SELECT f.*, COALESCE(u.n,0) unread FROM feeds f
         LEFT JOIN (SELECT feed_id, COUNT(*) n FROM articles WHERE unread=1 GROUP BY feed_id) u ON u.feed_id=f.id
-        WHERE f.owner_uid=? AND f.category_id=? ORDER BY f.title COLLATE NOCASE');
+        WHERE f.owner_uid=? AND f.category_id=? ORDER BY f.sort_order, f.title COLLATE NOCASE');
     $st->execute([$uid, $cat_id]);
     $out = [];
     foreach ($st->fetchAll() as $f) {
         if ($unread_only && !(int)$f['unread']) continue;
         $out[] = ['id' => (int)$f['id'], 'title' => $f['title'] !== '' ? $f['title'] : $f['feed_url'],
                   'unread' => (int)$f['unread'], 'cat_id' => (int)$f['category_id'], 'has_icon' => false,
-                  'last_updated' => (int)$f['last_updated'], 'order_id' => 0];
+                  'last_updated' => (int)$f['last_updated'], 'order_id' => (int)$f['sort_order']];
     }
     return $out;
 }
@@ -554,11 +859,16 @@ function api_starred(int $uid, int $limit): array {
 
 function handle_rss(): void {
     header('Content-Type: application/rss+xml; charset=utf-8');
-    if (RSS_KEY === '' || !hash_equals(RSS_KEY, (string)($_GET['key'] ?? ''))) {
-        http_response_code(403); exit("bad key\n");
+    $key = (string)($_GET['key'] ?? '');
+    $u = null;
+    if (preg_match('/^[0-9a-f]{32}$/', $key)) {                       // the user's own key (Settings -> starred RSS link)
+        $st = db()->prepare("SELECT * FROM users WHERE rss_key=? AND rss_key<>''"); $st->execute([$key]);
+        $u = $st->fetch() ?: null;
+    } elseif (RSS_KEY !== '' && RSS_KEY !== 'change-me-rss' && hash_equals(RSS_KEY, $key)) {   // old shared key, only if changed
+        $u = user_row(max(1, (int)($_GET['uid'] ?? 1)));
     }
-    $uid = max(1, (int)($_GET['uid'] ?? 1));
-    $u = user_row($uid);
+    if (!$u) { http_response_code(403); exit("bad key\n"); }
+    $uid = (int)$u['id'];
     if (!$u) { http_response_code(404); exit; }
     
     $items = headlines_query($uid, -1, 'all', 100);
@@ -569,11 +879,11 @@ function handle_rss(): void {
         $p = blob_decode((string)$r['data']);
         $ts = gmdate('D, d M Y H:i:s \G\M\T', (int)$r['updated']);
         echo '<item>';
-        echo '<title><![CDATA[' . $p['t'] . ']]></title>';
+        echo '<title><![CDATA[' . str_replace(']]>', ']]]]><![CDATA[>', $p['t']) . ']]></title>';
         echo '<link>' . htmlspecialchars($p['l']) . '</link>';
         echo '<guid isPermaLink="false">' . htmlspecialchars((string)$r['guid']) . '</guid>';
         echo '<pubDate>' . $ts . '</pubDate>';
-        echo '<content:encoded><![CDATA[' . $p['c'] . ']]></content:encoded>';
+        echo '<content:encoded><![CDATA[' . str_replace(']]>', ']]]]><![CDATA[>', $p['c']) . ']]></content:encoded>';
         if ($p['a']) echo '<author>' . htmlspecialchars($p['a']) . '</author>';
         echo '</item>';
     }
@@ -629,8 +939,9 @@ function api_subscribe(int $uid, string $url, int $cat): array {
     if (feed_exists($uid, $url))
         return ['status' => ['code' => 3, 'message' => 'Duplicate feed']];
     $db = db();
-    $db->prepare('INSERT INTO feeds(owner_uid,category_id,title,feed_url) VALUES(?,?,?,?)')
-       ->execute([$uid, owner_cat($uid, $cat), $url, $url]);
+    $cat = owner_cat($uid, $cat);
+    $db->prepare('INSERT INTO feeds(owner_uid,category_id,title,feed_url,sort_order) VALUES(?,?,?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM feeds WHERE owner_uid=? AND category_id=?))')
+       ->execute([$uid, $cat, $url, $url, $uid, $cat]);
     $fid = (int)$db->lastInsertId();
     update_feed_row($fid);
     return ['status' => ['code' => 1, 'message' => 'Feed added: ' . feed_title($fid)]];
@@ -666,23 +977,14 @@ function handle_rpc(): void {
 
 function rpc_call(string $a, int $uid): array {
     $db = db();
+    $admin = user_level($uid) >= 10;
     switch ($a) {
         case 'feeds': {
-            $st = $db->prepare('SELECT id,title FROM categories WHERE owner_uid=? ORDER BY title COLLATE NOCASE');
-            $st->execute([$uid]);
-            $cats = array_map(fn($r) => ['id' => (int)$r['id'], 'title' => $r['title']], $st->fetchAll());
-            $st = $db->prepare('SELECT f.id,f.category_id,f.title,f.feed_url,COALESCE(u.n,0) unread FROM feeds f
-                LEFT JOIN (SELECT feed_id,COUNT(*) n FROM articles WHERE unread=1 GROUP BY feed_id) u ON u.feed_id=f.id
-                WHERE f.owner_uid=? ORDER BY f.title COLLATE NOCASE');
-            $st->execute([$uid]);
-            $feeds = array_map(fn($r) => [
-                'id' => (int)$r['id'], 'category_id' => (int)$r['category_id'],
-                'title' => $r['title'] !== '' ? $r['title'] : $r['feed_url'], 'unread' => (int)$r['unread'],
-            ], $st->fetchAll());
-            return ['cats' => $cats, 'feeds' => $feeds, 'counters' => [
+            $last = (int)$db->query('SELECT COALESCE(MAX(last_updated),0) FROM feeds WHERE owner_uid=' . $uid)->fetchColumn();
+            return ['cats' => cat_list($uid), 'feeds' => feed_list($uid), 'counters' => [
                 'all' => count_unread($uid), 'fresh' => count_fresh($uid),
                 'starred' => count_starred($uid), 'due' => count_due($uid),
-            ]];
+            ], 'default_interval' => default_interval(), 'intervals' => INTERVAL_CHOICES, 'last_check' => $last];
         }
         case 'headlines': {
             $fid = (int)($_POST['feed_id'] ?? -4);
@@ -730,8 +1032,14 @@ function rpc_call(string $a, int $uid): array {
             if ($url === '' || filter_var($url, FILTER_VALIDATE_URL) === false || !preg_match('#^https?://#i', $url))
                 throw new RuntimeException('Invalid URL');
             if (feed_exists($uid, $url)) throw new RuntimeException('Already subscribed to this feed');
-            $db->prepare('INSERT INTO feeds(owner_uid,category_id,title,feed_url) VALUES(?,?,?,?)')
-               ->execute([$uid, owner_cat($uid, (int)($_POST['category_id'] ?? 0)), $url, $url]);
+            if (BLOCK_PRIVATE_FEEDS && !$admin) {
+                $ips = host_ips((string)parse_url($url, PHP_URL_HOST));
+                if (!$ips) throw new RuntimeException('That host could not be found');
+                foreach ($ips as $ip) if (!ip_is_public($ip)) throw new RuntimeException('Feeds on local / private network addresses are not allowed');
+            }
+            $cat = owner_cat($uid, (int)($_POST['category_id'] ?? 0));
+            $db->prepare('INSERT INTO feeds(owner_uid,category_id,title,feed_url,sort_order) VALUES(?,?,?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM feeds WHERE owner_uid=? AND category_id=?))')
+               ->execute([$uid, $cat, $url, $url, $uid, $cat]);
             $fid = (int)$db->lastInsertId();
             @set_time_limit(120);
             $added = update_feed_row($fid);
@@ -750,7 +1058,7 @@ function rpc_call(string $a, int $uid): array {
         case 'addCategory': {
             $t = trim((string)($_POST['title'] ?? ''));
             if ($t === '' || mb_strlen($t) > 100) throw new RuntimeException('Bad category name');
-            try { $db->prepare('INSERT INTO categories(owner_uid,title) VALUES(?,?)')->execute([$uid, $t]); }
+            try { $db->prepare('INSERT INTO categories(owner_uid,title,sort_order) VALUES(?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM categories WHERE owner_uid=?))')->execute([$uid, $t, $uid]); }
             catch (PDOException) { throw new RuntimeException('Category already exists'); }
             return [];
         }
@@ -763,9 +1071,30 @@ function rpc_call(string $a, int $uid): array {
         }
         case 'updateFeeds': {
             session_write_close(); // don't block other requests while fetching
-            @set_time_limit(600); @ignore_user_abort(true);
-            $r = update_due_feeds($uid);
-            return ['updated' => $r['feeds'], 'new_articles' => $r['articles']];
+            @set_time_limit(UPDATE_BUDGET + 60); @ignore_user_abort(true);
+            return refresh_feeds($uid, !empty($_POST['force']), UPDATE_BUDGET);
+        }
+        case 'setFeed': {
+            $r = [];
+            if (isset($_POST['update_interval'])) $r['update_interval'] = $_POST['update_interval'];
+            if (isset($_POST['category_id']))     $r['category_id'] = $_POST['category_id'];
+            set_feed($uid, (int)($_POST['feed_id'] ?? 0), $r);
+            return [];
+        }
+        case 'reorder': {                        // drag & drop: {"cats":[ids...], "feeds":{"catId":[feedIds...]}}
+            $o = json_decode((string)($_POST['order'] ?? ''), true);
+            if (!is_array($o)) throw new RuntimeException('bad order');
+            save_order($uid, (array)($o['cats'] ?? []), (array)($o['feeds'] ?? []));
+            return [];
+        }
+        case 'importOpml':  return opml_import($uid, (string)($_POST['opml'] ?? ''));
+        case 'prefs': {
+            if (($_POST['sub'] ?? '') === 'set') set_prefs($uid, array_intersect_key($_POST, ['theme' => 1, 'custom_css' => 1]));
+            return user_prefs($uid) + ['rss_url' => rss_url($uid)];
+        }
+        case 'newRssKey': {
+            $db->prepare("UPDATE users SET rss_key='' WHERE id=?")->execute([$uid]);
+            return ['rss_url' => rss_url($uid)];
         }
         case 'changePassword': {
             $u = user_row($uid);
@@ -776,23 +1105,41 @@ function rpc_call(string $a, int $uid): array {
             $db->prepare('UPDATE users SET pwd_hash=? WHERE id=?')->execute([password_hash($new, PASSWORD_DEFAULT), $uid]);
             return [];
         }
+        case 'admin': {                          // site settings
+            if (!$admin) throw new RuntimeException('admin only');
+            if (($_POST['sub'] ?? '') === 'set') {
+                if (isset($_POST['registration_open'])) set_setting('registration_open', $_POST['registration_open'] === '1' ? '1' : '0');
+                if (isset($_POST['default_interval'])) {
+                    $iv = (int)$_POST['default_interval'];
+                    if (!isset(INTERVAL_CHOICES[$iv])) throw new RuntimeException('Bad interval');
+                    set_setting('default_interval', (string)$iv);
+                }
+            }
+            return ['registration_open' => registration_open(), 'default_interval' => default_interval(),
+                    'warnings' => array_values(array_filter([
+                        CRON_KEY === 'change-me-cron' ? 'CRON_KEY is still the default "change-me-cron" — anyone can trigger ?op=cron. Change it at the top of index.php.' : '',
+                    ]))];
+        }
         case 'users': {
-            if (user_level($uid) < 10) throw new RuntimeException('admin only');
+            if (!$admin) throw new RuntimeException('admin only');
             $sub = (string)($_POST['sub'] ?? 'list');
             if ($sub === 'list') {
-                $rows = $db->query('SELECT id,login,access_level FROM users ORDER BY id')->fetchAll();
-                return ['users' => array_map(fn($r) => ['id' => (int)$r['id'], 'login' => $r['login'], 'access_level' => (int)$r['access_level']], $rows)];
+                $rows = $db->query('SELECT u.id,u.login,u.access_level,u.created,u.last_login,(SELECT COUNT(*) FROM feeds f WHERE f.owner_uid=u.id) nfeeds
+                                    FROM users u ORDER BY u.id')->fetchAll();
+                return ['users' => array_map(fn($r) => ['id' => (int)$r['id'], 'login' => $r['login'], 'access_level' => (int)$r['access_level'],
+                    'created' => $r['created'], 'last_login' => (int)$r['last_login'], 'feeds' => (int)$r['nfeeds']], $rows)];
             }
             if ($sub === 'add') {
                 $l = trim((string)($_POST['login'] ?? '')); $p = (string)($_POST['password'] ?? '');
                 if (!preg_match('/^[a-zA-Z0-9_.-]{3,64}$/', $l)) throw new RuntimeException('Bad login (3-64 chars: a-z 0-9 _ . -)');
                 if (strlen($p) < 8) throw new RuntimeException('Password too short (min 8)');
                 if (find_user($l)) throw new RuntimeException('User exists');
-                $db->prepare('INSERT INTO users(login,pwd_hash,access_level) VALUES(?,?,0)')
-                   ->execute([$l, password_hash($p, PASSWORD_DEFAULT)]);
+                $db->prepare('INSERT INTO users(login,pwd_hash,access_level) VALUES(?,?,?)')
+                   ->execute([$l, password_hash($p, PASSWORD_DEFAULT), !empty($_POST['admin']) ? 10 : 0]);
                 return [];
             }
             $id = (int)($_POST['id'] ?? 0);
+            if (!user_row($id)) throw new RuntimeException('No such user');
             if ($sub === 'del') {
                 if ($id === $uid) throw new RuntimeException('Cannot delete yourself');
                 $db->prepare('DELETE FROM articles WHERE feed_id IN (SELECT id FROM feeds WHERE owner_uid=?)')->execute([$id]);
@@ -805,6 +1152,11 @@ function rpc_call(string $a, int $uid): array {
                 $np = (string)($_POST['np'] ?? '');
                 if (strlen($np) < 8) throw new RuntimeException('Password too short');
                 $db->prepare('UPDATE users SET pwd_hash=? WHERE id=?')->execute([password_hash($np, PASSWORD_DEFAULT), $id]);
+                return [];
+            }
+            if ($sub === 'role') {
+                if ($id === $uid) throw new RuntimeException('You cannot change your own role');
+                $db->prepare('UPDATE users SET access_level=? WHERE id=?')->execute([!empty($_POST['admin']) ? 10 : 0, $id]);
                 return [];
             }
             throw new RuntimeException('bad sub');
@@ -828,15 +1180,19 @@ function handle_cron(): void {
 function do_login(): void {
     if (user_count() === 0) { header('Location: ?op=setup'); exit; }
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        if (throttled('login', 10, 900)) { render_login('Too many failed logins from here — wait 15 minutes.'); exit; }
         $u = find_user((string)($_POST['login'] ?? ''));
         $ok = hash_equals($_SESSION['csrf'] ?? '', (string)($_POST['csrf'] ?? ''))
             && $u && password_verify((string)($_POST['password'] ?? ''), $u['pwd_hash']);
         if ($ok) {
+            throttle_clear('login');
             session_regenerate_id(true);
             $_SESSION['uid'] = (int)$u['id'];
             $_SESSION['csrf'] = bin2hex(random_bytes(16));
+            db()->prepare('UPDATE users SET last_login=? WHERE id=?')->execute([time(), (int)$u['id']]);
             header('Location: ?'); exit;
         }
+        throttle_hit('login');
         render_login('Invalid login or password.'); exit;
     }
     render_login();
@@ -846,6 +1202,52 @@ function do_logout(): void {
     $_SESSION = []; session_destroy();
     header('Location: ?op=login'); exit;
 }
+
+/* Sign-up page - only while the admin has registration switched on (Settings -> Admin). */
+function do_register(): void {
+    if (user_count() === 0) { header('Location: ?op=setup'); exit; }
+    if (!registration_open()) { render_login('Registration is closed on this server — ask the admin for an account.'); exit; }
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        $l = trim((string)($_POST['login'] ?? ''));
+        $p = (string)($_POST['password'] ?? ''); $p2 = (string)($_POST['password2'] ?? '');
+        $err = null;
+        if (!hash_equals($_SESSION['csrf'] ?? '', (string)($_POST['csrf'] ?? ''))) $err = 'Bad token — reload the page.';
+        elseif (throttled('register', 5, 3600)) $err = 'Too many new accounts from here — try again later.';
+        elseif (!preg_match('/^[a-zA-Z0-9_.-]{3,64}$/', $l)) $err = 'Login must be 3-64 chars (a-z 0-9 _ . -).';
+        elseif (strlen($p) < 8) $err = 'Password must be at least 8 characters.';
+        elseif ($p !== $p2) $err = 'Passwords do not match.';
+        elseif (find_user($l)) $err = 'That login is taken.';
+        if ($err === null) {
+            throttle_hit('register');
+            db()->prepare('INSERT INTO users(login,pwd_hash,access_level,last_login) VALUES(?,?,0,?)')
+               ->execute([$l, password_hash($p, PASSWORD_DEFAULT), time()]);
+            $u = find_user($l);
+            session_regenerate_id(true);
+            $_SESSION['uid'] = (int)$u['id'];
+            $_SESSION['csrf'] = bin2hex(random_bytes(16));
+            header('Location: ?'); exit;
+        }
+        render_register($err); exit;
+    }
+    render_register();
+}
+
+function do_opml_export(): void {
+    $uid = sess_uid();
+    if ($uid <= 0) { header('Location: ?op=login'); exit; }
+    header('Content-Type: text/x-opml; charset=utf-8');
+    header('Content-Disposition: attachment; filename="feeds-' . date('Y-m-d') . '.opml"');
+    header('Cache-Control: no-store');
+    echo opml_export($uid);
+}
+
+function base_url(): string {
+    $https = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+    $path = strtok((string)($_SERVER['REQUEST_URI'] ?? '/'), '?');
+    return ($https ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . $path;
+}
+function rss_url(int $uid): string { return base_url() . '?op=rss&key=' . user_rss_key($uid); }
+
 
 function do_setup(): void {
     if (user_count() > 0) { header('Location: ?'); exit; }
@@ -858,8 +1260,8 @@ function do_setup(): void {
         elseif ($p !== $p2) $err = 'Passwords do not match.';
         elseif (!hash_equals($_SESSION['csrf'] ?? '', (string)($_POST['csrf'] ?? ''))) $err = 'Bad token.';
         if ($err === null) {
-            db()->prepare('INSERT INTO users(login,pwd_hash,access_level) VALUES(?,?,10)')
-               ->execute([$l, password_hash($p, PASSWORD_DEFAULT)]);
+            db()->prepare('INSERT INTO users(login,pwd_hash,access_level,last_login) VALUES(?,?,10,?)')
+               ->execute([$l, password_hash($p, PASSWORD_DEFAULT), time()]);
             $u = find_user($l);
             session_regenerate_id(true);
             $_SESSION['uid'] = (int)$u['id'];
@@ -891,7 +1293,7 @@ function render_login(?string $err = null): void {
     $csrf = ensure_csrf();
     ?><!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
-    <title>Sign in · tinytt</title><style><?= auth_css() ?></style></head><body>
+    <title>Sign in · tinytt</title><style><?= auth_css() ?> .alt{display:block;text-align:center;margin-top:12px;color:var(--tx2);font-size:13px}.alt a{color:var(--acc)}</style></head><body>
     <form class="card" method="post" action="?op=login" autocomplete="on">
       <h1>📡 tiny·tt</h1><p class="sub">encrypted rss reader — sign in</p>
       <?php if ($err): ?><p class="err"><?= htmlspecialchars($err) ?></p><?php endif; ?>
@@ -899,8 +1301,27 @@ function render_login(?string $err = null): void {
       <input name="login" placeholder="Login" required autofocus autocomplete="username">
       <input name="password" type="password" placeholder="Password" required autocomplete="current-password">
       <button type="submit">Sign in</button>
+      <?php if (registration_open()): ?><span class="alt">No account yet? <a href="?op=register">Create one</a></span><?php endif; ?>
     </form></body></html><?php
 }
+
+function render_register(?string $err = null): void {
+    $csrf = ensure_csrf();
+    ?><!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
+    <title>Create account · tinytt</title><style><?= auth_css() ?> .alt{display:block;text-align:center;margin-top:12px;color:var(--tx2);font-size:13px}.alt a{color:var(--acc)}</style></head><body>
+    <form class="card" method="post" action="?op=register">
+      <h1>📡 tiny·tt</h1><p class="sub">Create your account — your feeds stay private to you.</p>
+      <?php if ($err): ?><p class="err"><?= htmlspecialchars($err) ?></p><?php endif; ?>
+      <input type="hidden" name="csrf" value="<?= htmlspecialchars($csrf) ?>">
+      <input name="login" placeholder="Login (3-64: a-z 0-9 _ . -)" required autofocus autocomplete="username">
+      <input name="password" type="password" placeholder="Password (min 8)" required autocomplete="new-password">
+      <input name="password2" type="password" placeholder="Repeat password" required autocomplete="new-password">
+      <button type="submit">Create account</button>
+      <span class="alt">Have one? <a href="?op=login">Sign in</a></span>
+    </form></body></html><?php
+}
+
 
 function render_setup(?string $err = null): void {
     $csrf = ensure_csrf();
@@ -921,12 +1342,18 @@ function render_setup(?string $err = null): void {
 function render_ui(array $u): void {
     $csrf = ensure_csrf();
     $admin = user_level((int)$u['id']) >= 10;
-    $boot = ['csrf' => $csrf, 'uid' => (int)$u['id'], 'admin' => $admin, 'name' => $u['login']];
-?><!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
+    $prefs = user_prefs((int)$u['id']);
+    $theme = isset(THEMES[$prefs['theme']]) ? $prefs['theme'] : 'dark';
+    $boot = ['csrf' => $csrf, 'uid' => (int)$u['id'], 'admin' => $admin, 'name' => $u['login'], 'theme' => $theme, 'themes' => THEMES];
+?><!doctype html><html lang="en" data-theme="<?= htmlspecialchars($theme) ?>"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="<?= $theme === 'auto' ? 'dark light' : ($theme === 'dark' ? 'dark' : 'light') ?>">
 <title>tiny·tt — encrypted rss</title>
 <style>
-:root{--bg:#0e1116;--panel:#151a23;--panel2:#1b2230;--line:#242d3d;--tx:#d5dbe6;--tx2:#8b95a7;--acc:#5aa9e6;--gold:#e0b04e;--bad:#e5534b}
+/* theme colours with zero specificity (:where), so the user's own CSS - e.g. :root{--acc:red} - always wins */
+:where(:root){--bg:#0e1116;--panel:#151a23;--panel2:#1b2230;--line:#242d3d;--tx:#d5dbe6;--tx2:#8b95a7;--acc:#5aa9e6;--gold:#e0b04e;--bad:#e5534b;--input:#0d1017;--onacc:#08131c;--drop:#5aa9e633}
+:where(html[data-theme=light]){--bg:#f5f6f8;--panel:#ffffff;--panel2:#eef1f5;--line:#d8dde5;--tx:#1d2330;--tx2:#5b6677;--acc:#1f6fb2;--gold:#b7861f;--bad:#c93c35;--input:#ffffff;--onacc:#ffffff;--drop:#1f6fb22e}
+:where(html[data-theme=sepia]){--bg:#f3ead6;--panel:#faf4e4;--panel2:#eee3c8;--line:#dccfae;--tx:#3a3125;--tx2:#78684f;--acc:#8a5a2b;--gold:#b07a1f;--bad:#b3412f;--input:#fffaf0;--onacc:#ffffff;--drop:#8a5a2b2e}
+@media (prefers-color-scheme: light){:where(html[data-theme=auto]){--bg:#f5f6f8;--panel:#ffffff;--panel2:#eef1f5;--line:#d8dde5;--tx:#1d2330;--tx2:#5b6677;--acc:#1f6fb2;--gold:#b7861f;--bad:#c93c35;--input:#ffffff;--onacc:#ffffff;--drop:#1f6fb22e}}
 *{box-sizing:border-box}html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
 #app{display:flex;height:100vh;overflow:hidden}
@@ -935,27 +1362,35 @@ body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-appl
 .brand small{color:var(--tx2);font-weight:400}
 .userbox{display:flex;justify-content:space-between;align-items:center;padding:8px 16px;color:var(--tx2);font-size:13px;border-bottom:1px solid var(--line)}
 #feeds{flex:1;overflow:auto;padding:8px}
-.sec{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--tx2);padding:12px 8px 4px;display:flex;justify-content:space-between;align-items:center}
+.sec{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--tx2);padding:12px 8px 4px;display:flex;justify-content:space-between;align-items:center;border-radius:6px}
+.sec[draggable=true]{cursor:grab}
 .feed{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;cursor:pointer}
+.feed[draggable=true]{cursor:grab}
 .feed:hover{background:var(--panel2)}
 .feed.active{background:var(--panel2);outline:1px solid var(--line)}
+.feed.dragging,.sec.dragging{opacity:.4}
+.drop-before{box-shadow:inset 0 2px 0 var(--acc)}.drop-after{box-shadow:inset 0 -2px 0 var(--acc)}.drop-into{background:var(--drop)}
 .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.badge{background:var(--acc);color:#08131c;font-size:11px;font-weight:700;border-radius:99px;padding:1px 7px}
-.x{color:var(--tx2);cursor:pointer;padding:0 4px;visibility:hidden}
-.feed:hover .x,.sec:hover .x{visibility:visible}.x:hover{color:var(--bad)}
+.ferr{color:var(--bad);font-size:12px}
+.badge{background:var(--acc);color:var(--onacc);font-size:11px;font-weight:700;border-radius:99px;padding:1px 7px}
+.x,.gear{color:var(--tx2);cursor:pointer;padding:0 4px;visibility:hidden}
+.feed:hover .x,.sec:hover .x,.feed:hover .gear{visibility:visible}.x:hover{color:var(--bad)}.gear:hover{color:var(--acc)}
+@media(hover:none){.gear{visibility:visible}}
 .sub{border-top:1px solid var(--line);padding:10px}
-input,select,button{font:inherit;color:inherit}
-input,select{width:100%;background:#0d1017;border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin-bottom:6px;color:var(--tx)}
-input:focus,select:focus{outline:none;border-color:var(--acc)}
+input,select,button,textarea{font:inherit;color:inherit}
+input,select,textarea{width:100%;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin-bottom:6px;color:var(--tx)}
+textarea{font:13px/1.4 ui-monospace,Consolas,monospace;min-height:110px;resize:vertical}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc)}
 button{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 10px;cursor:pointer;color:var(--tx)}
 button:hover{border-color:var(--acc);color:var(--acc)}
-.row2{display:flex;gap:6px}.row2 input{margin:0;flex:1}
+.row2{display:flex;gap:6px}.row2 input,.row2 select{margin:0;flex:1}
 main{flex:1;display:flex;flex-direction:column;min-width:0}
 #topbar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
 #viewTitle{font-weight:600}.grow{flex:1}
+#chk{color:var(--tx2);font-size:12px}
 .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .seg button{border:0;border-radius:0;background:transparent;color:var(--tx2)}
-.seg button.on{background:var(--acc);color:#08131c;font-weight:600}
+.seg button.on{background:var(--acc);color:var(--onacc);font-weight:600}
 .tbtn{font-size:13px;padding:4px 9px}
 #list{flex:1;overflow:auto}
 .item{padding:10px 16px;border-bottom:1px solid var(--line);cursor:pointer}
@@ -977,26 +1412,33 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .acBody{max-width:46rem}
 .acBody img,.acBody video{max-width:100%;height:auto;border-radius:6px}
 .acBody a{color:var(--acc)}
-.acBody pre{background:#0d1017;padding:10px;border-radius:8px;overflow:auto}
+.acBody pre{background:var(--input);padding:10px;border-radius:8px;overflow:auto}
 .acBody blockquote{border-left:3px solid var(--line);margin-left:0;padding-left:12px;color:var(--tx2)}
 #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:99}
 .toast{background:var(--panel2);border:1px solid var(--acc);padding:9px 14px;border-radius:8px;box-shadow:0 6px 24px #0008;animation:fade 4s forwards}
 .toast.bad{border-color:var(--bad)}
 @keyframes fade{0%,80%{opacity:1}100%{opacity:0}}
 .spin{animation:rot 1s linear infinite;display:inline-block}@keyframes rot{to{transform:rotate(360deg)}}
-#modal{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:50}
-#modal[hidden]{display:none}
-.mbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;width:min(430px,92vw);max-height:85vh;overflow:auto}
+.modal{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:50}
+.modal[hidden]{display:none}
+.mbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;width:min(470px,92vw);max-height:88vh;overflow:auto}
 .mhead{display:flex;justify-content:space-between;font-weight:700;margin-bottom:10px}
-.urow{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.mbox .sec{padding-left:0}
+.hint{color:var(--tx2);font-size:12px;margin:0 0 6px}
+.warn{color:var(--bad);font-size:13px;margin:4px 0}
+.urow{display:flex;gap:6px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .urow button{padding:2px 8px;font-size:12px}
+.urow .who{flex:1;min-width:140px}.urow small{color:var(--tx2)}
+.chk{display:flex;gap:8px;align-items:center;margin:4px 0 8px}.chk input{width:auto;margin:0}
+code.link{display:block;word-break:break-all;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:12px;margin-bottom:6px}
 #btnMenu{display:none}
 @media(max-width:800px){
  #sb{position:fixed;left:0;top:0;bottom:0;z-index:40;transform:translateX(-100%);transition:.2s}
  body.sidenav #sb{transform:none;box-shadow:0 0 60px #000c}
  #btnMenu{display:inline-block}
 }
-</style></head><body>
+</style>
+<style id="userCss"><?= safe_css($prefs['custom_css']) ?></style></head><body>
 <div id="app">
   <aside id="sb">
     <div class="brand">📡 carss <small>encrypted</small></div>
@@ -1015,9 +1457,10 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
       <button id="btnMenu" class="tbtn">☰</button>
       <span id="viewTitle"></span>
       <span class="grow"></span>
+      <span id="chk" title="Feeds are fetched by themselves when their refresh interval is up"></span>
       <div class="seg"><button data-view="unread" class="on">Unread</button><button data-view="all">All</button></div>
       <button id="btnRead" class="tbtn" title="Mark this view as read">✓ Mark read</button>
-      <button id="btnUpd" class="tbtn" title="Fetch feeds now"><span id="updIcon">⟳</span> Refresh</button>
+      <button id="btnUpd" class="tbtn" title="Fetch all your feeds now"><span id="updIcon">⟳</span> Refresh</button>
       <button id="btnOut" class="tbtn" title="Log out">Logout</button>
     </div>
     <div id="list"></div>
@@ -1030,27 +1473,68 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
   </main>
 </div>
 <div id="toasts"></div>
-<div id="modal" hidden>
+
+<div id="modal" class="modal" hidden>
   <div class="mbox">
     <div class="mhead">Settings <button class="tbtn" id="mClose">✕</button></div>
+
+    <div class="sec">Appearance</div>
+    <select id="thSel"></select>
+    <p class="hint">Your own CSS (only for you, added after the theme) — e.g. <code>body{font-size:17px}</code> or <code>:root{--acc:#e67e22}</code></p>
+    <textarea id="thCss" spellcheck="false"></textarea>
+    <button id="thSave" style="width:100%">Save appearance</button>
+
+    <div class="sec">Feeds</div>
+    <div class="row2" style="margin-bottom:6px"><a href="?op=opml" id="opmlOut" style="flex:1"><button style="width:100%">⇩ Export OPML</button></a>
+      <button id="opmlInBtn" style="flex:1">⇧ Import OPML…</button><input type="file" id="opmlFile" accept=".opml,.xml,text/xml,text/x-opml" hidden></div>
+    <p class="hint">Import adds the feeds (folders become categories) and skips ones you already have. They are fetched by the next refresh.</p>
+
+    <div class="sec">Starred articles as RSS</div>
+    <code class="link" id="rssLink"></code>
+    <div class="row2"><button id="rssCopy" style="flex:1">Copy link</button><button id="rssNew" style="flex:1" title="The old link stops working">New link</button></div>
+
     <div class="sec">Change password</div>
     <input id="pwCur" type="password" placeholder="Current password">
     <input id="pwNew" type="password" placeholder="New password (min 8)">
     <button id="pwBtn" style="width:100%">Change password</button>
+
     <?php if ($admin): ?>
-    <div class="sec">Users (admin)</div>
+    <div class="sec">Admin — site</div>
+    <label class="chk"><input type="checkbox" id="adReg"> Anyone can create an account (sign-up link on the login page)</label>
+    <p class="hint">Default refresh interval for every feed (each feed can have its own — ⚙ next to it):</p>
+    <select id="adIv"></select>
+    <div id="adWarn"></div>
+    <div class="sec">Admin — users</div>
     <div id="userList"></div>
     <div class="row2" style="margin-top:8px">
       <input id="nuLogin" placeholder="login"><input id="nuPass" type="password" placeholder="password">
       <button id="nuBtn">Add</button>
     </div>
+    <label class="chk"><input type="checkbox" id="nuAdmin"> as admin</label>
     <?php endif; ?>
+  </div>
+</div>
+
+<div id="fmodal" class="modal" hidden>
+  <div class="mbox">
+    <div class="mhead"><span id="fmTitle">Feed</span> <button class="tbtn" id="fmClose">✕</button></div>
+    <code class="link" id="fmUrl"></code>
+    <p class="hint" id="fmInfo"></p>
+    <div class="sec">Category</div>
+    <select id="fmCat"></select>
+    <div class="sec">Refresh interval</div>
+    <select id="fmIv"></select>
+    <div class="sec">Position</div>
+    <div class="row2"><button id="fmUp" style="flex:1">▲ Move up</button><button id="fmDown" style="flex:1">▼ Move down</button></div>
+    <p class="hint">Or drag feeds and categories in the sidebar.</p>
+    <div class="row2" style="margin-top:10px"><button id="fmSave" style="flex:1">Save</button><button id="fmDel" style="flex:1">Unsubscribe…</button></div>
   </div>
 </div>
 <script>
 const B = <?= json_encode($boot, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
 const $ = s => document.querySelector(s);
-const S = { feeds:[], cats:[], counters:{all:0,fresh:0,starred:0,due:0}, fid:-4, view:'unread', items:[], cur:null, busy:false };
+const S = { feeds:[], cats:[], counters:{all:0,fresh:0,starred:0,due:0}, fid:-4, view:'unread', items:[], cur:null, busy:false,
+            intervals:{}, defIv:3600, lastCheck:0 };
 
 async function rpc(a, p={}) {
   const fd = new URLSearchParams(); fd.set('a', a);
@@ -1066,6 +1550,7 @@ function relTime(ts){ const d = Math.max(0, Date.now()/1000 - ts);
   if (d < 60) return 'now'; if (d < 3600) return Math.floor(d/60)+'m';
   if (d < 86400) return Math.floor(d/3600)+'h'; if (d < 86400*7) return Math.floor(d/86400)+'d';
   return new Date(ts*1000).toLocaleDateString(); }
+function ivName(s){ return S.intervals[s] || (s >= 3600 ? (s/3600)+' h' : (s/60)+' min'); }
 function toast(msg, bad){ const t = document.createElement('div'); t.className = 'toast'+(bad?' bad':'');
   t.textContent = msg; $('#toasts').appendChild(t); setTimeout(() => t.remove(), 4200); }
 function feedTitle(id){ if (id === -4) return 'All articles'; if (id === -3) return 'Fresh';
@@ -1074,17 +1559,21 @@ function feedTitle(id){ if (id === -4) return 'All articles'; if (id === -3) ret
 async function loadAll(){ await loadFeeds(); await loadHeadlines(); }
 async function loadFeeds(){
   const j = await rpc('feeds');
-  S.feeds = j.feeds; S.cats = j.cats; S.counters = j.counters;
-  renderSidebar(); renderCatSelect();
+  S.feeds = j.feeds; S.cats = j.cats; S.counters = j.counters; S.intervals = j.intervals; S.defIv = j.default_interval; S.lastCheck = j.last_check;
+  renderSidebar(); renderCatSelect(); renderChk();
+}
+function renderChk(){
+  const ago = t => { const r = relTime(t); return r === 'now' ? 'just now' : r + ' ago'; };
+  $('#chk').textContent = S.lastCheck ? `checked ${ago(S.lastCheck)} · every ${ivName(S.defIv)}` : '';
 }
 function renderCatSelect(){
-  $('#subCat').innerHTML = '<option value="0">Uncategorized</option>' +
-    S.cats.map(c => `<option value="${c.id}">${esc(c.title)}</option>`).join('');
+  const opts = '<option value="0">Uncategorized</option>' + S.cats.map(c => `<option value="${c.id}">${esc(c.title)}</option>`).join('');
+  $('#subCat').innerHTML = opts; $('#fmCat').innerHTML = opts;
 }
 function renderSidebar(){
-  const item = (id,name,count,del='') =>
+  const item = (id,name,count) =>
     `<div class="feed${S.fid===id?' active':''}" data-id="${id}">
-       <span class="x" style="visibility:hidden">·</span>${del}
+       <span class="x" style="visibility:hidden">·</span>
        <span class="fname">${esc(name)}</span>
        ${count>0?`<span class="badge">${count>999?'999+':count}</span>`:''}</div>`;
   let html = '<div class="sec">Views</div>'
@@ -1094,16 +1583,21 @@ function renderSidebar(){
   const byCat = {0:[]};
   for (const f of S.feeds) (byCat[f.category_id] ??= []).push(f);
   for (const c of [{id:0,title:'Uncategorized'}, ...S.cats]) {
-    html += `<div class="sec">${esc(c.title)}${c.id>0?`<span class="x" data-delcat="${c.id}" title="Delete category">✕</span>`:''}</div>`;
-    for (const f of (byCat[c.id] || []))
-      html += `<div class="feed${S.fid===f.id?' active':''}" data-id="${f.id}">
+    html += `<div class="sec" data-cat="${c.id}"${c.id>0?' draggable="true" title="Drag to reorder categories"':''}>${esc(c.title)}${c.id>0?`<span class="x" data-delcat="${c.id}" title="Delete category">✕</span>`:''}</div>`;
+    for (const f of (byCat[c.id] || [])) {
+      const tip = `${f.feed_url}\nchecked ${f.last_updated ? relTime(f.last_updated)+' ago' : 'never'} · every ${ivName(f.update_interval || S.defIv)}${f.update_interval ? '' : ' (default)'}` + (f.last_error ? `\nlast error: ${f.last_error}` : '');
+      html += `<div class="feed${S.fid===f.id?' active':''}" data-id="${f.id}" data-feed="${f.id}" data-cat="${c.id}" draggable="true" title="${esc(tip)}">
         <span class="x" data-delfeed="${f.id}" title="Unsubscribe">✕</span>
-        <span class="fname">${esc(f.title)}</span>
-        ${f.unread>0?`<span class="badge">${f.unread>999?'999+':f.unread}</span>`:''}</div>`;
+        <span class="fname">${esc(f.title)}</span>${f.last_error?'<span class="ferr" title="'+esc(f.last_error)+'">⚠</span>':''}
+        ${f.unread>0?`<span class="badge">${f.unread>999?'999+':f.unread}</span>`:''}
+        <span class="gear" data-gear="${f.id}" title="Feed settings">⚙</span></div>`;
+    }
   }
   $('#feeds').innerHTML = html;
 }
 $('#feeds').addEventListener('click', e => {
+  const g = e.target.closest('[data-gear]');
+  if (g) { e.stopPropagation(); openFeedDlg(+g.dataset.gear); return; }
   const df = e.target.closest('[data-delfeed]');
   if (df) { e.stopPropagation();
     if (confirm('Unsubscribe this feed and delete its articles?'))
@@ -1119,6 +1613,98 @@ $('#feeds').addEventListener('click', e => {
   const f = e.target.closest('.feed');
   if (f) selectFeed(+f.dataset.id);
 });
+
+/* ---- drag & drop: feeds (reorder, or onto another category) and categories (reorder) ---- */
+const DD = { el:null, kind:null };
+function clearDrop(){ document.querySelectorAll('.drop-before,.drop-after,.drop-into').forEach(x => x.classList.remove('drop-before','drop-after','drop-into')); }
+function currentOrder(){                      // read the order straight from the sidebar
+  const cats = [...document.querySelectorAll('#feeds .sec[data-cat]')].map(x => +x.dataset.cat).filter(id => id > 0);
+  const feeds = {}; let cat = null;
+  for (const n of document.querySelectorAll('#feeds .sec[data-cat], #feeds .feed[data-feed]')) {
+    if (n.classList.contains('sec')) { cat = +n.dataset.cat; feeds[cat] = feeds[cat] || []; }
+    else if (cat !== null) feeds[cat].push(+n.dataset.feed);
+  }
+  return { cats, feeds };
+}
+async function saveOrder(){
+  try { await rpc('reorder', { order: JSON.stringify(currentOrder()) }); }
+  catch (e) { toast(e.message, 1); }
+  await loadFeeds();
+}
+$('#feeds').addEventListener('dragstart', e => {
+  const f = e.target.closest('.feed[data-feed]'), c = e.target.closest('.sec[draggable=true]');
+  DD.el = f || c; DD.kind = f ? 'feed' : (c ? 'cat' : null);
+  if (!DD.el) return;
+  DD.el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', DD.kind);
+});
+$('#feeds').addEventListener('dragend', () => { if (DD.el) DD.el.classList.remove('dragging'); DD.el = null; clearDrop(); });
+function dropTarget(e){
+  if (!DD.el) return null;
+  if (DD.kind === 'feed') {
+    const f = e.target.closest('.feed[data-feed]'); if (f && f !== DD.el) {
+      const r = f.getBoundingClientRect(); return { el:f, where: e.clientY < r.top + r.height/2 ? 'before' : 'after' }; }
+    const c = e.target.closest('.sec[data-cat]'); if (c) return { el:c, where:'into' };
+  } else {
+    const c = e.target.closest('.sec[draggable=true]'); if (c && c !== DD.el) {
+      const r = c.getBoundingClientRect(); return { el:c, where: e.clientY < r.top + r.height/2 ? 'before' : 'after' }; }
+  }
+  return null;
+}
+$('#feeds').addEventListener('dragover', e => {
+  const t = dropTarget(e); clearDrop(); if (!t) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = 'move'; t.el.classList.add('drop-' + t.where);
+});
+$('#feeds').addEventListener('drop', e => {
+  const t = dropTarget(e); clearDrop(); if (!t) return;
+  e.preventDefault();
+  if (DD.kind === 'feed') {
+    if (t.where === 'into') t.el.after(DD.el); else t.el[t.where === 'before' ? 'before' : 'after'](DD.el);
+  } else {                                     // move the category header together with its feeds
+    const group = [DD.el]; let n = DD.el.nextElementSibling;
+    while (n && n.classList.contains('feed')) { group.push(n); n = n.nextElementSibling; }
+    let anchor = t.el;
+    if (t.where === 'after') { let m = t.el.nextElementSibling; while (m && m.classList.contains('feed')) { anchor = m; m = m.nextElementSibling; } }
+    if (t.where === 'before') group.forEach(g => anchor.before(g)); else group.slice().reverse().forEach(g => anchor.after(g));
+  }
+  saveOrder();
+});
+
+/* ---- per-feed settings (also the way to reorder on phones / touch screens) ---- */
+let FM = null;
+function ivOptions(withDefault){
+  return (withDefault ? `<option value="0">Site default (${esc(ivName(S.defIv))})</option>` : '') +
+    Object.entries(S.intervals).map(([s,n]) => `<option value="${s}">${esc(n)}</option>`).join('');
+}
+function openFeedDlg(id){
+  const f = S.feeds.find(x => x.id === id); if (!f) return;
+  FM = f;
+  $('#fmTitle').textContent = f.title; $('#fmUrl').textContent = f.feed_url;
+  $('#fmInfo').textContent = `Last checked ${f.last_updated ? relTime(f.last_updated)+' ago' : 'never'} · next check ${f.next_update > Date.now()/1000 ? 'in ' + relTime(2*Date.now()/1000 - f.next_update) : 'on the next refresh'}` + (f.last_error ? ` · last error: ${f.last_error}` : '');
+  $('#fmCat').value = f.category_id; $('#fmIv').innerHTML = ivOptions(true); $('#fmIv').value = f.update_interval;
+  $('#fmodal').hidden = false;
+}
+function moveFeed(dir){
+  const el = document.querySelector(`#feeds .feed[data-feed="${FM.id}"]`); if (!el) return;
+  const sib = dir < 0 ? el.previousElementSibling : el.nextElementSibling;
+  if (!sib || !sib.classList.contains('feed') || !sib.dataset.feed) return toast(dir < 0 ? 'Already first in its category' : 'Already last in its category');
+  if (dir < 0) sib.before(el); else sib.after(el);
+  saveOrder();
+}
+$('#fmUp').onclick = () => moveFeed(-1); $('#fmDown').onclick = () => moveFeed(1);
+$('#fmClose').onclick = () => $('#fmodal').hidden = true;
+$('#fmodal').addEventListener('click', e => { if (e.target.id === 'fmodal') $('#fmodal').hidden = true; });
+$('#fmSave').onclick = async () => {
+  try {
+    const p = { feed_id: FM.id, update_interval: $('#fmIv').value };
+    if (+$('#fmCat').value !== FM.category_id) p.category_id = $('#fmCat').value;
+    await rpc('setFeed', p); $('#fmodal').hidden = true; toast('Feed saved'); await loadFeeds();
+  } catch (e) { toast(e.message, 1); }
+};
+$('#fmDel').onclick = () => {
+  if (!confirm('Unsubscribe this feed and delete its articles?')) return;
+  rpc('removeFeed', { feed_id: FM.id }).then(() => { $('#fmodal').hidden = true; if (S.fid == FM.id) S.fid = -4; loadAll(); }).catch(err => toast(err.message, 1));
+};
+
 function selectFeed(id){ S.fid = id; closeArticle(); renderSidebar(); loadHeadlines(); }
 
 async function loadHeadlines(){
@@ -1192,16 +1778,23 @@ function syncArticleMeta(){ if (S.cur && $('#aStar')) $('#aStar').textContent = 
 function closeArticle(){ $('#article').style.display = 'none'; $('#list').style.display = 'block'; S.cur = null; }
 $('#aBack').onclick = closeArticle;
 
-async function refreshFeeds(silent){
+/* refresh: due feeds only (automatic), or every feed (the button); big lists go in batches */
+async function refreshFeeds(force){
   if (S.busy) return; S.busy = true; $('#updIcon').classList.add('spin');
+  let upd = 0, added = 0;
   try {
-    const j = await rpc('updateFeeds');
-    toast(`${silent?'Auto-refresh: ':''}${j.updated} feed(s), ${j.new_articles} new article(s)`);
+    for (let round = 0; round < 40; round++) {
+      const j = await rpc('updateFeeds', force ? { force:1 } : {});
+      upd += j.updated; added += j.new_articles;
+      if (!j.remaining || !j.updated) break;
+      toast(`Fetched ${upd} feed(s), ${j.remaining} to go…`);
+    }
+    toast(`${force?'':'Auto-refresh: '}${upd} feed(s), ${added} new article(s)`);
     await loadAll();
   } catch (e) { toast(e.message, 1); }
   finally { S.busy = false; $('#updIcon').classList.remove('spin'); }
 }
-$('#btnUpd').onclick = () => refreshFeeds(false);
+$('#btnUpd').onclick = () => refreshFeeds(true);
 $('#btnRead').onclick = async () => {
   if (!confirm(`Mark everything in “${feedTitle(S.fid)}” as read?`)) return;
   try { await rpc('markFeedRead', { feed_id: S.fid }); await loadAll(); } catch (e) { toast(e.message, 1); }
@@ -1230,26 +1823,66 @@ $('#catBtn').onclick = async () => {
   catch (e) { toast(e.message, 1); }
 };
 
+/* ---- settings ---- */
 function closeModal(){ $('#modal').hidden = true; }
-$('#btnSet').onclick = () => { $('#modal').hidden = false; if (B.admin) loadUsers().catch(() => {}); };
-$('#mClose').onclick = closeModal;
+$('#thSel').innerHTML = Object.entries(B.themes).map(([k,n]) => `<option value="${k}">${esc(n)}</option>`).join('');
+$('#thSel').value = B.theme;
+$('#thSel').onchange = () => document.documentElement.dataset.theme = $('#thSel').value;          // live preview
+$('#thCss').oninput = () => $('#userCss').textContent = $('#thCss').value;
+async function loadPrefs(){
+  const j = await rpc('prefs');
+  $('#thSel').value = j.theme; $('#thCss').value = j.custom_css; $('#rssLink').textContent = j.rss_url;
+}
+$('#btnSet').onclick = () => { $('#modal').hidden = false; loadPrefs().catch(e => toast(e.message, 1)); if (B.admin) { loadUsers().catch(() => {}); loadAdmin().catch(() => {}); } };
+$('#mClose').onclick = () => { closeModal(); };
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+$('#thSave').onclick = async () => {
+  try { await rpc('prefs', { sub:'set', theme: $('#thSel').value, custom_css: $('#thCss').value }); B.theme = $('#thSel').value; toast('Appearance saved'); }
+  catch (e) { toast(e.message, 1); }
+};
+$('#opmlInBtn').onclick = () => $('#opmlFile').click();
+$('#opmlFile').onchange = async () => {
+  const f = $('#opmlFile').files[0]; if (!f) return;
+  try {
+    const j = await rpc('importOpml', { opml: await f.text() });
+    toast(`OPML: ${j.added} feed(s) added, ${j.duplicates} already there` + (j.categories ? `, ${j.categories} new categor${j.categories>1?'ies':'y'}` : '') + (j.invalid ? `, ${j.invalid} invalid` : ''));
+    $('#opmlFile').value = ''; await loadFeeds();
+    if (j.added) refreshFeeds(false);
+  } catch (e) { toast(e.message, 1); }
+};
+$('#rssCopy').onclick = () => navigator.clipboard.writeText($('#rssLink').textContent).then(() => toast('Link copied'), () => toast('Copy failed', 1));
+$('#rssNew').onclick = async () => {
+  if (!confirm('Make a new link? The old one stops working.')) return;
+  try { const j = await rpc('newRssKey'); $('#rssLink').textContent = j.rss_url; toast('New link made'); } catch (e) { toast(e.message, 1); }
+};
 $('#pwBtn').onclick = async () => {
   try { await rpc('changePassword', { current: $('#pwCur').value, new: $('#pwNew').value });
         toast('Password changed'); $('#pwCur').value = $('#pwNew').value = ''; }
   catch (e) { toast(e.message, 1); }
 };
 <?php if ($admin): ?>
+async function loadAdmin(){
+  const j = await rpc('admin');
+  $('#adReg').checked = j.registration_open;
+  $('#adIv').innerHTML = ivOptions(false); $('#adIv').value = j.default_interval;
+  $('#adWarn').innerHTML = j.warnings.map(w => `<p class="warn">⚠ ${esc(w)}</p>`).join('');
+}
+$('#adReg').onchange = () => rpc('admin', { sub:'set', registration_open: $('#adReg').checked ? '1' : '0' })
+  .then(() => toast($('#adReg').checked ? 'Sign-up is open' : 'Sign-up is closed')).catch(e => toast(e.message, 1));
+$('#adIv').onchange = () => rpc('admin', { sub:'set', default_interval: $('#adIv').value })
+  .then(() => { toast('Default refresh interval saved'); loadFeeds(); }).catch(e => toast(e.message, 1));
 async function loadUsers(){
   const j = await rpc('users', { sub:'list' });
   $('#userList').innerHTML = j.users.map(u =>
-    `<div class="urow"><span style="flex:1">${esc(u.login)}${u.access_level>=10?' <em>(admin)</em>':''}</span>
+    `<div class="urow"><span class="who">${esc(u.login)}${u.access_level>=10?' <em>(admin)</em>':''}<br>
+       <small>${u.feeds} feed(s) · last login ${u.last_login ? relTime(u.last_login)+' ago' : 'never'}</small></span>
      <button data-uid="${u.id}" data-act="pw">reset pw</button>
-     ${u.id!==B.uid?`<button data-uid="${u.id}" data-act="del">✕</button>`:''}</div>`).join('');
+     ${u.id!==B.uid?`<button data-uid="${u.id}" data-act="role" data-admin="${u.access_level>=10?0:1}">${u.access_level>=10?'make user':'make admin'}</button>
+                     <button data-uid="${u.id}" data-act="del">✕</button>`:''}</div>`).join('');
 }
 $('#nuBtn').onclick = async () => {
-  try { await rpc('users', { sub:'add', login: $('#nuLogin').value, password: $('#nuPass').value });
-        toast('User added'); $('#nuLogin').value = $('#nuPass').value = ''; loadUsers(); }
+  try { await rpc('users', { sub:'add', login: $('#nuLogin').value, password: $('#nuPass').value, admin: $('#nuAdmin').checked ? 1 : '' });
+        toast('User added'); $('#nuLogin').value = $('#nuPass').value = ''; $('#nuAdmin').checked = false; loadUsers(); }
   catch (e) { toast(e.message, 1); }
 };
 $('#userList').addEventListener('click', async e => {
@@ -1259,6 +1892,8 @@ $('#userList').addEventListener('click', async e => {
     if (b.dataset.act === 'pw') {
       const np = prompt('New password (min 8):'); if (!np) return;
       await rpc('users', { sub:'reset', id, np }); toast('Password reset');
+    } else if (b.dataset.act === 'role') {
+      await rpc('users', { sub:'role', id, admin: b.dataset.admin === '1' ? 1 : '' }); loadUsers();
     } else {
       if (!confirm('Delete this user, their feeds and articles?')) return;
       await rpc('users', { sub:'del', id }); loadUsers();
@@ -1269,7 +1904,8 @@ $('#userList').addEventListener('click', async e => {
 
 addEventListener('keydown', e => {
   if (e.key === 'Escape') {
-    if (!$('#modal').hidden) closeModal();
+    if (!$('#fmodal').hidden) $('#fmodal').hidden = true;
+    else if (!$('#modal').hidden) closeModal();
     else if ($('#article').style.display === 'block') closeArticle();
   }
 });
@@ -1277,21 +1913,30 @@ addEventListener('keydown', e => {
 (async function init(){
   try {
     await loadAll();
-    if (S.counters.due > 0) refreshFeeds(true); // lazy background update
+    if (S.counters.due > 0) refreshFeeds(false); // lazy background update
   } catch (e) { toast(e.message, 1); }
+  // while the page stays open: fetch whatever becomes due (checked every 5 minutes)
+  setInterval(async () => { if (S.busy) return; try { await loadFeeds(); if (S.counters.due > 0) refreshFeeds(false); } catch (e) {} }, 300000);
+  setInterval(renderChk, 60000);
 })();
 </script>
 <noscript><p style="padding:20px">This app requires JavaScript.</p></noscript>
 </body></html><?php
 }
 
+
 /* -------------------------------- router -------------------------------- */
 ensure_data_dir();
 init_schema();
+migrate_schema();
 
 $op = strtolower((string)($_REQUEST['op'] ?? ''));
 
 $sid = (string)($_GET['sid'] ?? $_POST['sid'] ?? '');
+if ($sid === '' && $op === 'api') {                  // tt-rss clients send the session id inside the JSON body
+    $jb = json_decode((string)file_get_contents('php://input'), true);
+    if (is_array($jb) && isset($jb['sid'])) $sid = (string)$jb['sid'];
+}
 if ($sid !== '' && preg_match('/^[A-Za-z0-9,\-]{8,128}$/', $sid)) session_id($sid);
 ini_set('session.use_strict_mode', '1');
 ini_set('session.gc_maxlifetime', (string)SESSION_LIFETIME);
@@ -1311,6 +1956,8 @@ switch ($op) {
     case 'logout': do_logout();   exit;
     case 'login':  do_login();    exit;
     case 'setup':  do_setup();    exit;
+    case 'register': do_register(); exit;
+    case 'opml':   do_opml_export(); exit;
 }
 
 if (user_count() === 0) { render_setup(); exit; }
