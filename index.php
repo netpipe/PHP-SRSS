@@ -22,7 +22,7 @@ const DATA_DIR            = __DIR__ . '/data';
 const ACCESS_KEY          = '';                     // master key; '' = auto-generate DATA_DIR/.key
 const CRON_KEY            = 'change-me-cron';       // '' disables ?op=cron
 const SESSION_LIFETIME    = 604800;                 // 7 days
-const FETCH_TIMEOUT       = 20;                     // seconds per feed
+const FETCH_TIMEOUT       = 12;                     // seconds per feed (dead feeds don't hold a refresh for long)
 const MAX_FETCH_BYTES     = 2 * 1024 * 1024;
 const MAX_ARTICLES_PER_FEED = 500;
 const PURGE_DAYS          = 60;                     // purge READ articles older than this (0 = keep)
@@ -283,7 +283,7 @@ function fetch_url(string $url, bool $allowPrivate = true): array { // [ok, body
         $ch = curl_init($url);
         $opts = [
             CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_TIMEOUT => FETCH_TIMEOUT, CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => FETCH_TIMEOUT, CURLOPT_CONNECTTIMEOUT => 6,
             CURLOPT_USERAGENT => USER_AGENT, CURLOPT_ACCEPT_ENCODING => '',
             CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_MAXFILESIZE => MAX_FETCH_BYTES,
@@ -696,7 +696,9 @@ function refresh_feeds(int $uid, bool $force, int $budget): array {
     $ids = $st->fetchAll(PDO::FETCH_COLUMN);
     $t0 = microtime(true); $feeds = 0; $articles = 0;
     foreach ($ids as $fid) {
-        if ($budget > 0 && $feeds > 0 && microtime(true) - $t0 > $budget) break;
+        // start another feed only if even a worst-case fetch still fits in the budget: each request then
+        // stays under ~25 s (shared hosts / proxies often cut requests at 30 s; 71 imported feeds took 42 s before)
+        if ($budget > 0 && $feeds > 0 && microtime(true) - $t0 > $budget - FETCH_TIMEOUT) break;
         $articles += update_feed_row((int)$fid); $feeds++;
     }
     if ($feeds) purge_old();
