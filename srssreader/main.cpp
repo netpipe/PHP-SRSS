@@ -161,11 +161,180 @@ public:
 };
 
 /* ------------------------------------------------------- main window */
+/* ------------------------------------------------------------------ article view with images
+   QTextBrowser only loads local images: remote <img> stayed empty. This view downloads them
+   (async, cached), resolves relative / protocol-relative / lazy-loaded (data-src, srcset) URLs
+   against the article link, follows redirects (never https -> http), and scales big images
+   down to the panel width (Qt's rich text ignores CSS max-width). */
+class ArticleView : public QTextBrowser {
+    Q_OBJECT
+public:
+    QNetworkAccessManager nam;
+    QUrl base;                                  // the article's link: base for relative image URLs
+    bool loadImages = true;
+    QHash<QString, QImage> cache;               // original images by absolute URL
+    QSet<QString> failed, pending;
+    QString lastError;
+    int fetched = 0;
+    QTimer relayoutTimer;
+    static const qint64 MaxBytes = 15 * 1024 * 1024;
+
+    explicit ArticleView(QWidget *p = 0) : QTextBrowser(p) {
+        relayoutTimer.setSingleShot(true); relayoutTimer.setInterval(120);
+        connect(&relayoutTimer, &QTimer::timeout, this, [this]() { refreshImages(); });
+    }
+
+    /* lazy-load attributes -> src, srcset -> src, drop width/height so big images can be scaled */
+    static QString prepareHtml(const QString &html) {
+        static const QRegularExpression imgRe(QLatin1String("<img\\b[^>]*>"), QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression attrRe(QLatin1String("([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s\"'>]+)"));
+        QString out; int last = 0;
+        QRegularExpressionMatchIterator it = imgRe.globalMatch(html);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            out += html.mid(last, m.capturedStart() - last); last = m.capturedEnd();
+            QMap<QString, QString> a;
+            QRegularExpressionMatchIterator ai = attrRe.globalMatch(m.captured(0));
+            while (ai.hasNext()) {
+                const QRegularExpressionMatch am = ai.next();
+                QString v = am.captured(2);
+                if (v.startsWith(QLatin1Char('"')) || v.startsWith(QLatin1Char('\''))) v = v.mid(1, v.size() - 2);
+                a.insert(am.captured(1).toLower(), v);
+            }
+            QString src = a.value(QLatin1String("src")).trimmed();
+            const bool placeholder = src.isEmpty() || src.startsWith(QLatin1String("data:")) || src.contains(QLatin1String("blank.gif"))
+                                     || src.contains(QLatin1String("pixel.gif")) || src.contains(QLatin1String("spacer.gif"));
+            for (const char *k : {"data-src", "data-lazy-src", "data-original", "data-lazy", "data-url"})
+                if (placeholder && !a.value(QLatin1String(k)).trimmed().isEmpty()) { src = a.value(QLatin1String(k)).trimmed(); break; }
+            if ((src.isEmpty() || src.startsWith(QLatin1String("data:"))) && !a.value(QLatin1String("srcset")).isEmpty()) {
+                // srcset "url 480w, url2 800w": take the largest candidate
+                int bestW = -1;
+                for (const QString &c : a.value(QLatin1String("srcset")).split(QLatin1Char(','), QString::SkipEmptyParts)) {
+                    const QStringList parts = c.trimmed().split(QRegularExpression(QLatin1String("\\s+")));
+                    if (parts.isEmpty()) continue;
+                    int w = parts.size() > 1 ? parts[1].left(parts[1].size() - 1).toInt() : 0;
+                    if (w > bestW) { bestW = w; src = parts[0]; }
+                }
+            }
+            if (src.isEmpty()) { out += QLatin1String("<i>[image]</i>"); continue; }
+            QString tag = QLatin1String("<img src=\"") + src.toHtmlEscaped() + QLatin1Char('"');
+            if (a.contains(QLatin1String("alt"))) tag += QLatin1String(" alt=\"") + a.value(QLatin1String("alt")).toHtmlEscaped() + QLatin1Char('"');
+            tag += QLatin1Char('>');
+            out += tag;
+        }
+        out += html.mid(last);
+        return out;
+    }
+
+    QUrl resolve(const QUrl &u) const {
+        QString s = u.toString();
+        if (s.startsWith(QLatin1String("//"))) return QUrl((base.scheme().isEmpty() ? QLatin1String("https") : base.scheme()) + QLatin1Char(':') + s);
+        if (u.isRelative() && base.isValid()) return base.resolved(u);
+        return u;
+    }
+
+    int maxWidth() const { return qMax(80, viewport()->width() - 2 * int(document()->documentMargin()) - 12); }
+    QImage fitted(const QImage &img) const {
+        if (img.width() <= maxWidth()) return img;
+        return img.scaledToWidth(maxWidth(), Qt::SmoothTransformation);
+    }
+    QImage placeholder(const QString &text) const {
+        QFontMetrics fm(font());
+        const QString t = QStringLiteral("🖼 ") + (text.isEmpty() ? QLatin1String("image unavailable") : text);
+        QImage img(qMin(maxWidth(), fm.horizontalAdvance(t) + 16), fm.height() + 10, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img); p.setPen(palette().color(QPalette::Mid)); p.drawRect(img.rect().adjusted(0, 0, -1, -1));
+        p.setPen(palette().color(QPalette::Text)); p.drawText(img.rect(), Qt::AlignCenter, fm.elidedText(t, Qt::ElideRight, img.width() - 8));
+        return img;
+    }
+
+    void showHtml(const QString &html, const QUrl &articleLink) {
+        base = articleLink;
+        // a fresh document per article: QTextDocument::clear() keeps the old images as resources
+        // (memory grows, and "images off" still showed them). Keep the stylesheet and font.
+        QTextDocument *old = document(), *doc = new QTextDocument(this);
+        doc->setDefaultStyleSheet(old->defaultStyleSheet());
+        doc->setDefaultFont(old->defaultFont());
+        doc->setDocumentMargin(old->documentMargin());
+        setDocument(doc);                       // the view owns the old one (its child) and deletes it here
+        setHtml(loadImages ? prepareHtml(html) : html);
+    }
+
+    QVariant loadResource(int type, const QUrl &name) override {
+        if (type != QTextDocument::ImageResource) return QTextBrowser::loadResource(type, name);
+        const QUrl abs = resolve(name);
+        const QString key = abs.toString();
+        if (!loadImages) return placeholder(QLatin1String("images off"));
+        if (abs.scheme() != QLatin1String("http") && abs.scheme() != QLatin1String("https"))
+            return QTextBrowser::loadResource(type, name);
+        if (cache.contains(key)) return fitted(cache.value(key));
+        if (failed.contains(key)) return placeholder(QString());
+        if (abs.scheme() == QLatin1String("https") && !QSslSocket::supportsSsl()) {
+            // Qt 5.12 needs the OpenSSL 1.1 libraries for https (Windows/Linux); macOS has its own
+            failed.insert(key); lastError = QLatin1String("no SSL support in this Qt build (OpenSSL 1.1 libraries missing)");
+            return placeholder(QLatin1String("https image: OpenSSL 1.1 libraries missing"));
+        }
+        if (!pending.contains(key)) fetch(abs, name);
+        return QImage();                        // empty until it arrives; then the document is re-laid out
+    }
+
+    void fetch(const QUrl &abs, const QUrl &docName) {
+        const QString key = abs.toString();
+        pending.insert(key);
+        QNetworkRequest rq(abs);
+        rq.setRawHeader("User-Agent", "Mozilla/5.0 (compatible; SRSS-Reader/1.1)");
+        rq.setRawHeader("Accept", "image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8");
+        rq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        rq.setMaximumRedirectsAllowed(5);
+        QNetworkReply *r = nam.get(rq);
+        QTimer *t = new QTimer(r); t->setSingleShot(true);
+        connect(t, &QTimer::timeout, r, &QNetworkReply::abort);
+        t->start(20000);
+        connect(r, &QNetworkReply::downloadProgress, r, [r](qint64 got, qint64) { if (got > MaxBytes) r->abort(); });
+        const QUrl docUrl = base;
+        connect(r, &QNetworkReply::finished, this, [this, r, key, docName, docUrl]() {
+            r->deleteLater();
+            pending.remove(key);
+            QImage img;
+            if (r->error() == QNetworkReply::NoError) img = QImage::fromData(r->readAll());
+            if (img.isNull()) {
+                failed.insert(key);
+                lastError = r->error() != QNetworkReply::NoError ? r->errorString()
+                          : QLatin1String("unsupported image format (") + r->header(QNetworkRequest::ContentTypeHeader).toString() + QLatin1Char(')');
+            } else {
+                if (cache.size() > 300) cache.clear();
+                cache.insert(key, img);
+                ++fetched;
+            }
+            if (docUrl != base) return;          // the user moved to another article meanwhile: just keep it cached
+            document()->addResource(QTextDocument::ImageResource, docName, img.isNull() ? placeholder(QString()) : fitted(img));
+            relayoutTimer.start();
+        });
+    }
+
+    /* re-scale every image of the current article to the panel width and re-lay out */
+    void refreshImages() {
+        if (!loadImages) return;                // (a scrollbar appearing = a resize: must not bring images back)
+        QTextBlock b = document()->begin();
+        for (; b.isValid(); b = b.next())
+            for (QTextBlock::iterator i = b.begin(); !i.atEnd(); ++i) {
+                const QTextImageFormat f = i.fragment().charFormat().toImageFormat();
+                if (!f.isValid()) continue;
+                const QUrl name(f.name()); const QString key = resolve(name).toString();
+                if (cache.contains(key)) document()->addResource(QTextDocument::ImageResource, name, fitted(cache.value(key)));
+            }
+        document()->markContentsDirty(0, document()->characterCount());
+        viewport()->update();
+    }
+protected:
+    void resizeEvent(QResizeEvent *e) override { QTextBrowser::resizeEvent(e); if (e->oldSize().width() != e->size().width()) relayoutTimer.start(); }
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     Api *api;
-    FeedTree *tree; QTreeWidget *heads; QTextBrowser *body; QLabel *artTitle, *artMeta, *statusL;
+    FeedTree *tree; QTreeWidget *heads; ArticleView *body; QLabel *artTitle, *artMeta, *statusL;
     QLineEdit *filter;
     QAction *aRefresh, *aMarkRead, *aUnreadOnly, *aStar, *aToggleRead, *aOpen;
     QTimer autoTimer;
@@ -208,6 +377,11 @@ public:
             a->setChecked(s.value(QLatin1String("autoMinutes"), 5).toInt() == m);
             connect(a, &QAction::triggered, this, [this, m]() { QSettings().setValue(QLatin1String("autoMinutes"), m); setAutoRefresh(m); });
         }
+        QAction *aImg = mm->addAction(QLatin1String("Load images in articles"));
+        aImg->setCheckable(true); aImg->setChecked(s.value(QLatin1String("loadImages"), true).toBool());
+        connect(aImg, &QAction::toggled, this, [this](bool on) {
+            QSettings().setValue(QLatin1String("loadImages"), on); body->loadImages = on; showArticle(curArt);
+        });
         mm->addSeparator();
         mm->addAction(QLatin1String("Sign out"), this, [this]() { signOut(); });
         more->setMenu(mm); tb->addWidget(more);
@@ -234,7 +408,8 @@ public:
         QHBoxLayout *ab = new QHBoxLayout();
         QPushButton *bStar = new QPushButton(QStringLiteral("☆ Star (S)")), *bRead = new QPushButton(QLatin1String("Mark unread (M)")), *bOpen = new QPushButton(QLatin1String("Open in browser (O)"));
         ab->addWidget(artMeta, 1); ab->addWidget(bStar); ab->addWidget(bRead); ab->addWidget(bOpen);
-        body = new QTextBrowser(); body->setOpenExternalLinks(true); body->setOpenLinks(true);
+        body = new ArticleView(); body->setOpenExternalLinks(true); body->setOpenLinks(true);
+        body->loadImages = QSettings().value(QLatin1String("loadImages"), true).toBool();
         av->addWidget(artTitle); av->addLayout(ab); av->addWidget(body, 1);
         connect(bStar, &QPushButton::clicked, this, [this]() { toggleStar(); });
         connect(bRead, &QPushButton::clicked, this, [this]() { toggleRead(); });
@@ -589,7 +764,7 @@ public:
         curArt = a;
         const bool has = !a.isEmpty();
         starBtn->setEnabled(has); readBtn->setEnabled(has);
-        if (!has) { artTitle->setText(QString()); artMeta->setText(QString()); body->setHtml(QLatin1String("<p style='color:gray'>Pick an article.</p>")); return; }
+        if (!has) { artTitle->setText(QString()); artMeta->setText(QString()); body->showHtml(QLatin1String("<p style='color:gray'>Pick an article.</p>"), QUrl()); return; }
         const QString link = a.value(QLatin1String("link")).toString();
         artTitle->setText(QString(QLatin1String("<a href=\"%1\" style=\"text-decoration:none\">%2</a>")).arg(link.toHtmlEscaped(), a.value(QLatin1String("title")).toString().toHtmlEscaped()));
         QString meta = a.value(QLatin1String("feed_title")).toString() + QStringLiteral(" · ") + QDateTime::fromSecsSinceEpoch(a.value(QLatin1String("updated")).toInt()).toString(QLatin1String("ddd dd MMM yyyy HH:mm"));
@@ -601,7 +776,7 @@ public:
         body->document()->setDefaultStyleSheet(QString(QLatin1String("body{color:%1} a{color:%2} pre{background:%3} img{max-width:100%}"))
                                                .arg(p.color(QPalette::Text).name(), p.color(QPalette::Link).name(), p.color(QPalette::AlternateBase).name()));
         const QString c = a.value(QLatin1String("content")).toString();
-        body->setHtml(c.isEmpty() ? QLatin1String("<i>(no content stored)</i>") : c);
+        body->showHtml(c.isEmpty() ? QLatin1String("<i>(no content stored)</i>") : c, QUrl(link));
     }
     void updateArticle(int id, int field, int mode) {
         api->call(QLatin1String("updateArticle"), QJsonObject{{QLatin1String("article_ids"), QString::number(id)}, {QLatin1String("field"), field}, {QLatin1String("mode"), mode}},
